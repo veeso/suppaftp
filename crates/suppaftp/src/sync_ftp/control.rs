@@ -275,6 +275,40 @@ where
             guard: lock(control),
         }
     }
+
+    /// Returns the reply bytes already read from the control socket into the reader's buffer
+    /// but not yet consumed.
+    ///
+    /// A server can send a preliminary `1xx` and the final reply close together, and the read
+    /// that collects the first one can pull the second into this buffer as well, leaving
+    /// nothing on the socket underneath. A caller watching the control socket while a transfer
+    /// runs (by peeking it) is then blind to a refusal already sitting here; this exposes
+    /// exactly those bytes, so the watch can look at the right layer. Under TLS the buffer
+    /// holds plaintext, so the reply stays readable here even when the wire bytes are not.
+    ///
+    /// Inspecting the slice does not consume any bytes: they remain available to the next read
+    /// from the control reader. The slice borrows this [`ControlSocket`], so it keeps the
+    /// control connection locked: copy what is needed and drop the socket before finishing or
+    /// dropping a [`super::TransferStream`] (dropping one finalizes it, which takes the same
+    /// lock) or sending another command.
+    ///
+    /// Bytes that a reply read has already taken out of the reader, such as a partly read
+    /// line, are not included.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// use suppaftp::FtpStream;
+    ///
+    /// let stream = FtpStream::connect("127.0.0.1:21").unwrap();
+    /// let pending = stream.get_ref().buffered_reply_bytes().to_vec();
+    /// if pending.starts_with(b"5") {
+    ///     // a permanent failure reply is already waiting
+    /// }
+    /// ```
+    pub fn buffered_reply_bytes(&self) -> &[u8] {
+        self.guard.reader.buffer()
+    }
 }
 
 impl<T> Deref for ControlSocket<'_, T>
@@ -285,6 +319,92 @@ where
 
     fn deref(&self) -> &Self::Target {
         self.guard.socket()
+    }
+}
+
+#[cfg(test)]
+mod buffered_reply_tests {
+    use std::io::{ErrorKind, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::FtpStream;
+
+    const TWO_REPLIES: &[u8] = b"220 ready\r\n550 refused\r\n";
+
+    /// Connects to `addr` and returns once `len` bytes wait on the socket, so that the first
+    /// read of the control reader can take all of them at once whatever the segmentation (a TCP
+    /// read returns what has already been received, up to its buffer size). Every wait, a
+    /// blocked `peek` included, is bounded by one five-second deadline: past it the test fails
+    /// saying how many bytes arrived, and it fails at once if the server closes the connection
+    /// without sending anything.
+    fn connect_when_ready(addr: SocketAddr, len: usize) -> TcpStream {
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut probe = vec![0; len];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "only {seen} of {len} bytes reached the socket within five seconds"
+            );
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            seen = match stream.peek(&mut probe) {
+                Ok(seen) => seen,
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    panic!("only {seen} of {len} bytes reached the socket within five seconds")
+                }
+                Err(err) => panic!("peek failed: {err}"),
+            };
+            assert!(
+                seen > 0,
+                "the server closed the connection before sending {len} bytes"
+            );
+            if seen >= len {
+                stream.set_read_timeout(None).unwrap();
+                return stream;
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Both replies are already waiting on the socket when the welcome is read, so that read
+    /// pulls both into the reader: the second one is visible there, unconsumed, while the
+    /// socket underneath has nothing left to read.
+    #[test]
+    fn a_reply_pulled_with_the_previous_one_is_visible_and_not_consumed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(TWO_REPLIES).unwrap();
+            socket
+        });
+
+        let socket = connect_when_ready(addr, TWO_REPLIES.len());
+        let stream = FtpStream::connect_with_stream(socket).unwrap();
+        let _server_socket = server.join().unwrap();
+        assert_eq!(stream.get_ref().buffered_reply_bytes(), b"550 refused\r\n");
+        // Reading it did not consume it.
+        assert_eq!(stream.get_ref().buffered_reply_bytes(), b"550 refused\r\n");
+    }
+
+    /// Nothing buffered beyond the reply a command consumed: the slice is empty.
+    #[test]
+    fn nothing_is_buffered_after_a_lone_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(b"220 ready\r\n").unwrap();
+            socket
+        });
+
+        let stream = FtpStream::connect(addr).unwrap();
+        let _server_socket = server.join().unwrap();
+        assert!(stream.get_ref().buffered_reply_bytes().is_empty());
     }
 }
 

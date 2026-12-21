@@ -324,6 +324,41 @@ where
     pub(super) fn new(guard: MutexGuard<'a, ControlChannel<T>>) -> Self {
         Self { guard }
     }
+
+    /// Returns the reply bytes already read from the control socket into the reader's buffer
+    /// but not yet consumed.
+    ///
+    /// A server can send a preliminary `1xx` and the final reply close together, and the read
+    /// that collects the first one can pull the second into this buffer as well, leaving
+    /// nothing on the socket underneath. A caller watching the control socket while a transfer
+    /// runs (by peeking it) is then blind to a refusal already sitting here; this exposes
+    /// exactly those bytes, so the watch can look at the right layer. Under TLS the buffer
+    /// holds plaintext, so the reply stays readable here even when the wire bytes are not.
+    ///
+    /// Inspecting the slice does not consume any bytes: they remain available to the next read
+    /// from the control reader. The slice borrows this [`ControlSocket`], so it keeps the
+    /// control connection locked: copy what is needed and drop the socket before finishing a
+    /// [`super::TransferStream`] or sending another command.
+    ///
+    /// Bytes that a reply read has already taken out of the reader, such as a partly read
+    /// line, are not included.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// use suppaftp::tokio::AsyncFtpStream;
+    ///
+    /// # async fn run() {
+    /// let stream = AsyncFtpStream::connect("127.0.0.1:21").await.unwrap();
+    /// let pending = stream.get_ref().await.buffered_reply_bytes().to_vec();
+    /// if pending.starts_with(b"5") {
+    ///     // a permanent failure reply is already waiting
+    /// }
+    /// # }
+    /// ```
+    pub fn buffered_reply_bytes(&self) -> &[u8] {
+        self.guard.reader.buffer()
+    }
 }
 
 impl<T> Deref for ControlSocket<'_, T>
@@ -334,6 +369,96 @@ where
 
     fn deref(&self) -> &Self::Target {
         self.guard.socket()
+    }
+}
+
+#[cfg(test)]
+mod buffered_reply_tests {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::tokio::AsyncFtpStream;
+
+    const TWO_REPLIES: &[u8] = b"220 ready\r\n550 refused\r\n";
+
+    /// Connects to `addr` and returns once `len` bytes wait on the socket, so that the first
+    /// read of the control reader can take all of them at once whatever the segmentation (a TCP
+    /// read returns what has already been received, up to its buffer size). Every wait, a
+    /// blocked `peek` included, is bounded by one five-second deadline: past it the test fails
+    /// saying how many bytes arrived, and it fails at once if the server closes the connection
+    /// without sending anything.
+    async fn connect_when_ready(addr: SocketAddr, len: usize) -> TcpStream {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut probe = vec![0; len];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "only {seen} of {len} bytes reached the socket within five seconds"
+            );
+            seen = tokio::time::timeout(remaining, stream.peek(&mut probe))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("only {seen} of {len} bytes reached the socket within five seconds")
+                })
+                .unwrap();
+            assert!(
+                seen > 0,
+                "the server closed the connection before sending {len} bytes"
+            );
+            if seen >= len {
+                return stream;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Both replies are already waiting on the socket when the welcome is read, so that read
+    /// pulls both into the reader: the second one is visible there, unconsumed, while the
+    /// socket underneath has nothing left to read.
+    #[tokio::test]
+    async fn a_reply_pulled_with_the_previous_one_is_visible_and_not_consumed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(TWO_REPLIES).await.unwrap();
+            socket
+        });
+
+        let socket = connect_when_ready(addr, TWO_REPLIES.len()).await;
+        let stream = AsyncFtpStream::connect_with_stream(socket).await.unwrap();
+        let _server_socket = server.await.unwrap();
+        assert_eq!(
+            stream.get_ref().await.buffered_reply_bytes(),
+            b"550 refused\r\n"
+        );
+        // Reading it did not consume it.
+        assert_eq!(
+            stream.get_ref().await.buffered_reply_bytes(),
+            b"550 refused\r\n"
+        );
+    }
+
+    /// Nothing buffered beyond the reply a command consumed: the slice is empty.
+    #[tokio::test]
+    async fn nothing_is_buffered_after_a_lone_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"220 ready\r\n").await.unwrap();
+            socket
+        });
+
+        let stream = AsyncFtpStream::connect(addr).await.unwrap();
+        let _server_socket = server.await.unwrap();
+        assert!(stream.get_ref().await.buffered_reply_bytes().is_empty());
     }
 }
 
